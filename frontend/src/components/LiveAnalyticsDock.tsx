@@ -214,6 +214,15 @@ export function LiveAnalyticsDock({
                   >
                     {event.decision}
                   </span>
+                  {event.auditMessage.includes("WATCHDOG_FALLBACK") ? (
+                    <span className="rounded border border-amber-400/55 bg-amber-500/20 px-1.5 py-0.5 font-semibold text-amber-200">
+                      WATCHDOG_FALLBACK
+                    </span>
+                  ) : event.auditMessage.includes("WATCHDOG_RESTORE") ? (
+                    <span className="rounded border border-emerald-400/55 bg-emerald-500/20 px-1.5 py-0.5 font-semibold text-emerald-200">
+                      WATCHDOG_RESTORE
+                    </span>
+                  ) : null}
                   <span className="text-cyan-300">
                     {event.originalAction} &rarr; {event.approvedPhase}
                   </span>

@@ -3,6 +3,7 @@ import type {
   ABFrameSnapshot,
   BenchmarkSummary,
   ChartHistoryPoint,
+  ControlMode,
   JunctionID,
   ScenarioPreset,
   ShieldEventEntry,
@@ -44,6 +45,8 @@ export interface UseCorridorSocketResult {
   shieldEvents: ShieldEventEntry[];
   connectionStatus: SocketConnectionStatus;
   isRunning: boolean;
+  aiFaultActive: boolean;
+  controlMode: ControlMode;
   scenario: ScenarioPreset;
   speedMultiplier: SpeedMultiplier;
   evInjectedAtJa: boolean;
@@ -55,6 +58,7 @@ export interface UseCorridorSocketResult {
   setScenario: (nextScenario: ScenarioPreset) => Promise<void>;
   setSpeed: (nextSpeed: SpeedMultiplier) => Promise<void>;
   injectEv: () => Promise<void>;
+  toggleFault: () => Promise<void>;
   runBenchmark: (targetScenario?: ScenarioPreset) => Promise<BenchmarkSummary>;
 }
 
@@ -65,6 +69,10 @@ export function useCorridorSocket(): UseCorridorSocketResult {
   const [connectionStatus, setConnectionStatus] =
     useState<SocketConnectionStatus>("reconnecting");
   const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [aiFaultActive, setAiFaultActive] = useState<boolean>(false);
+  const [controlMode, setControlMode] = useState<ControlMode>(
+    "AEGISFLOW_AUTONOMOUS"
+  );
   const [scenario, setScenarioState] =
     useState<ScenarioPreset>("peak_spillback");
   const [speedMultiplier, setSpeedMultiplier] = useState<SpeedMultiplier>(1);
@@ -92,6 +100,8 @@ export function useCorridorSocket(): UseCorridorSocketResult {
       }
       const typed = data as unknown as SimControlResponse;
       setIsRunning(typed.is_running);
+      setAiFaultActive(Boolean(typed.ai_fault_active));
+      setControlMode(typed.control_mode ?? "AEGISFLOW_AUTONOMOUS");
       setScenarioState(typed.scenario);
       setSpeedMultiplier(typed.speed_multiplier);
       setEvInjectedAtJa(typed.ev_injected_at_ja);
@@ -131,8 +141,16 @@ export function useCorridorSocket(): UseCorridorSocketResult {
     (frame: ABFrameSnapshot): void => {
       setLatestFrame(frame);
       setScenarioState(frame.scenario);
+      if (typeof frame.ai_fault_active === "boolean") {
+        setAiFaultActive(frame.ai_fault_active);
+      }
+      if (frame.control_mode) {
+        setControlMode(frame.control_mode);
+      }
 
-      if (
+      if (typeof frame.is_running === "boolean") {
+        setIsRunning(frame.is_running);
+      } else if (
         frame.baseline.kpis.ev_completed &&
         frame.aegisflow.kpis.ev_completed
       ) {
@@ -163,15 +181,24 @@ export function useCorridorSocket(): UseCorridorSocketResult {
           prevPhase !== undefined && prevPhase !== cmd.approved_phase;
         lastPhasesRef.current[jid] = cmd.approved_phase;
 
+        const isWatchdog =
+          cmd.audit_message.includes("WATCHDOG_FALLBACK") ||
+          cmd.audit_message.includes("WATCHDOG_RESTORE");
         const isNotable =
+          isWatchdog ||
           cmd.shield_decision !== "APPROVED" ||
           phaseChanged ||
           frame.tick === 0 ||
           cmd.original_action_type !== "HOLD";
 
         if (isNotable) {
+          const idTag = cmd.audit_message.includes("WATCHDOG_FALLBACK")
+            ? "wf"
+            : cmd.audit_message.includes("WATCHDOG_RESTORE")
+              ? "wr"
+              : "cmd";
           newEvents.push({
-            id: `${frame.tick}-${jid}-${cmd.timestamp}`,
+            id: `${frame.tick}-${jid}-${cmd.timestamp}-${idTag}`,
             tick: frame.tick,
             timestamp: cmd.timestamp,
             junctionId: jid,
@@ -365,6 +392,16 @@ export function useCorridorSocket(): UseCorridorSocketResult {
     }
   }, [isRunning, postSimControl, scenario, speedMultiplier]);
 
+  const toggleFault = useCallback(async (): Promise<void> => {
+    try {
+      await postSimControl({ action: "toggle_fault" });
+    } catch (err: unknown) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to toggle AI fault mode"
+      );
+    }
+  }, [postSimControl]);
+
   const runBenchmark = useCallback(
     async (targetScenario?: ScenarioPreset): Promise<BenchmarkSummary> => {
       const activeScenario = targetScenario ?? scenario;
@@ -390,6 +427,8 @@ export function useCorridorSocket(): UseCorridorSocketResult {
     shieldEvents,
     connectionStatus,
     isRunning,
+    aiFaultActive,
+    controlMode,
     scenario,
     speedMultiplier,
     evInjectedAtJa,
@@ -401,6 +440,7 @@ export function useCorridorSocket(): UseCorridorSocketResult {
     setScenario,
     setSpeed,
     injectEv,
+    toggleFault,
     runBenchmark,
   };
 }

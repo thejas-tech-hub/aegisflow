@@ -26,6 +26,8 @@ export type ScenarioPreset =
 
 export type SpeedMultiplier = 1 | 2 | 4;
 
+export type ControlMode = "AEGISFLOW_AUTONOMOUS" | "FAILSAFE_FIXED_TIME";
+
 export type SimControlAction =
   | "start"
   | "pause"
@@ -33,7 +35,8 @@ export type SimControlAction =
   | "reset"
   | "set_scenario"
   | "set_speed"
-  | "inject_ev";
+  | "inject_ev"
+  | "toggle_fault";
 
 export type SocketConnectionStatus = "connected" | "reconnecting" | "offline";
 
@@ -158,6 +161,9 @@ export interface ComparisonKPIs {
 export interface ABFrameSnapshot {
   tick: number;
   scenario: ScenarioPreset;
+  ai_fault_active?: boolean;
+  control_mode?: ControlMode;
+  is_running?: boolean;
   baseline: BaselineTrackSnapshot;
   aegisflow: AegisFlowTrackSnapshot;
   comparison_kpis: ComparisonKPIs;
@@ -172,6 +178,8 @@ export interface SimControlRequest {
 export interface SimControlResponse {
   status: string;
   is_running: boolean;
+  ai_fault_active: boolean;
+  control_mode: ControlMode;
   scenario: ScenarioPreset;
   speed_multiplier: SpeedMultiplier;
   tick: number;

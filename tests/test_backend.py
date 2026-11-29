@@ -158,3 +158,45 @@ def test_perception_snapshot_endpoint(tmp_path: Path) -> None:
         assert isinstance(payload["ev_triggered"], bool)
     finally:
         hub.db_path = original_db
+
+
+def test_toggle_fault_switches_failsafe_mode_and_streams_ws(tmp_path: Path) -> None:
+    """POST toggle_fault enables FAILSAFE_FIXED_TIME over WS and toggles back off cleanly."""
+    original_db = hub.db_path
+    hub.db_path = tmp_path / "test_telemetry.db"
+    try:
+        with TestClient(app) as client:
+            reset_resp = client.post(
+                "/api/v1/sim/control",
+                json={"action": "reset", "scenario": "peak_spillback"},
+            )
+            assert reset_resp.status_code == 200
+            assert reset_resp.json()["ai_fault_active"] is False
+
+            on_resp = client.post(
+                "/api/v1/sim/control",
+                json={"action": "toggle_fault"},
+            )
+            assert on_resp.status_code == 200
+            on_body = on_resp.json()
+            assert on_body["ai_fault_active"] is True
+            assert on_body["control_mode"] == "FAILSAFE_FIXED_TIME"
+
+            with client.websocket_connect("/ws/corridor") as websocket:
+                frame = websocket.receive_json()
+
+            assert frame["ai_fault_active"] is True
+            assert frame["control_mode"] == "FAILSAFE_FIXED_TIME"
+            assert "WATCHDOG_FALLBACK" in frame["aegisflow"]["commands"]["J_B"]["audit_message"]
+
+            off_resp = client.post(
+                "/api/v1/sim/control",
+                json={"action": "toggle_fault"},
+            )
+            assert off_resp.status_code == 200
+            off_body = off_resp.json()
+            assert off_body["ai_fault_active"] is False
+            assert off_body["control_mode"] == "AEGISFLOW_AUTONOMOUS"
+    finally:
+        hub.ai_fault_active = False
+        hub.db_path = original_db
