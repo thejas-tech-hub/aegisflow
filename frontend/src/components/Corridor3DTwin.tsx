@@ -33,7 +33,45 @@ const Z_BASELINE = -13.5;
 const Z_AEGISFLOW = 13.5;
 const ROAD_WIDTH = 7.6;
 const STOP_LINE_OFFSET = 3.6;
-const MAX_VEHICLES_PER_CLASS = 180;
+const MAX_VEHICLES_PER_CLASS = 280;
+const WORLD_X_MIN = -105;
+const WORLD_X_MAX = 115;
+const CORRIDOR_WORLD_SPAN = WORLD_X_MAX - WORLD_X_MIN;
+
+type VehicleKind = "moto" | "auto" | "car" | "bus";
+
+const VEHICLE_HALF_LEN: Record<VehicleKind, number> = {
+  moto: 0.48,
+  auto: 0.6,
+  car: 0.93,
+  bus: 2.05,
+};
+
+interface WestboundAgent {
+  kind: VehicleKind;
+  x: number;
+  z: number;
+  speed: number;
+  cruiseSpeed: number;
+  halfLen: number;
+}
+
+interface CrossStreetAgent {
+  kind: VehicleKind;
+  x: number;
+  z: number;
+  dir: 1 | -1;
+  speed: number;
+  cruiseSpeed: number;
+  halfLen: number;
+  junctionId: JunctionID;
+  track: "baseline" | "aegisflow";
+}
+
+interface RoadwayBundle {
+  rigs: Record<JunctionID, GantryRig>;
+  curbMat: THREE.MeshStandardMaterial;
+}
 
 function metersToWorldX(meters: number): number {
   return (meters - CORRIDOR_CENTER_M) * WORLD_SCALE;
@@ -281,7 +319,7 @@ function buildRoadway(
   scene: THREE.Scene,
   trackZ: number,
   curbHex: number
-): Record<JunctionID, GantryRig> {
+): RoadwayBundle {
   const roadLength = 220;
   const roadCenterX = 5;
 
@@ -308,14 +346,14 @@ function buildRoadway(
   southCurb.position.set(roadCenterX, 0.09, trackZ + ROAD_WIDTH / 2 + 0.12);
   scene.add(northCurb, southCurb);
 
-  // Crisp bright dashed road dividers
+  // Two-way centerline median dashes separating Westbound (-Z half) & Eastbound (+Z half)
   const dashCount = 44;
-  const dashGeo = new THREE.PlaneGeometry(2.5, 0.2);
+  const dashGeo = new THREE.PlaneGeometry(2.5, 0.18);
   dashGeo.rotateX(-Math.PI / 2);
   const dashMat = new THREE.MeshBasicMaterial({
-    color: 0x94a3b8,
+    color: 0xfbbf24,
     transparent: true,
-    opacity: 0.65,
+    opacity: 0.58,
   });
   const dashInst = new THREE.InstancedMesh(dashGeo, dashMat, dashCount);
   const dummy = new THREE.Object3D();
@@ -328,18 +366,15 @@ function buildRoadway(
   scene.add(dashInst);
 
   const rigs = {} as Record<JunctionID, GantryRig>;
-  const crossGeo = new THREE.BoxGeometry(6.8, 0.1, 17.0);
-  const crossMat = new THREE.MeshStandardMaterial({
-    color: 0x0b1324,
-    roughness: 0.88,
-  });
-  const stopLineGeo = new THREE.PlaneGeometry(0.36, ROAD_WIDTH - 0.5);
-  stopLineGeo.rotateX(-Math.PI / 2);
+  const halfStopGeo = new THREE.PlaneGeometry(0.34, ROAD_WIDTH / 2 - 0.55);
+  halfStopGeo.rotateX(-Math.PI / 2);
   const stopLineMat = new THREE.MeshBasicMaterial({
     color: 0xf1f5f9,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.9,
   });
+  const nsStopGeo = new THREE.PlaneGeometry(2.8, 0.32);
+  nsStopGeo.rotateX(-Math.PI / 2);
   const pillarGeo = new THREE.CylinderGeometry(0.16, 0.2, 5.4, 10);
   const beamGeo = new THREE.BoxGeometry(0.45, 0.4, ROAD_WIDTH + 2.0);
   const steelMat = new THREE.MeshStandardMaterial({
@@ -352,19 +387,16 @@ function buildRoadway(
   poolGeo.rotateX(-Math.PI / 2);
   const signalGlowTexture = createSignalGlowTexture();
   const crosswalkGeo = new THREE.BoxGeometry(0.42, 0.035, ROAD_WIDTH - 0.9);
+  const nsCrosswalkGeo = new THREE.BoxGeometry(0.42, 0.035, 1.3);
   const crosswalkMat = new THREE.MeshBasicMaterial({
     color: 0xe2e8f0,
     transparent: true,
-    opacity: 0.76,
+    opacity: 0.72,
     depthWrite: false,
   });
 
   for (const jid of JUNCTION_ORDER) {
     const jx = metersToWorldX(JUNCTION_METERS[jid]);
-
-    const crossMesh = new THREE.Mesh(crossGeo, crossMat);
-    crossMesh.position.set(jx, 0.01, trackZ);
-    scene.add(crossMesh);
 
     const stripeCount = 9;
     const crosswalk = new THREE.InstancedMesh(
@@ -385,9 +417,33 @@ function buildRoadway(
     crosswalk.instanceMatrix.needsUpdate = true;
     scene.add(crosswalk);
 
-    const stopLine = new THREE.Mesh(stopLineGeo, stopLineMat);
-    stopLine.position.set(jx - STOP_LINE_OFFSET, 0.098, trackZ);
-    scene.add(stopLine);
+    // Northbound & Southbound crosswalk stripes flanking each intersection
+    for (const side of [-1, 1] as const) {
+      const nsWalk = new THREE.InstancedMesh(nsCrosswalkGeo, crosswalkMat, 6);
+      for (let s = 0; s < 6; s += 1) {
+        dummy.position.set(
+          jx - 2.3 + s * 0.92,
+          0.095,
+          trackZ + side * (ROAD_WIDTH / 2 + 0.85)
+        );
+        dummy.updateMatrix();
+        nsWalk.setMatrixAt(s, dummy.matrix);
+      }
+      nsWalk.instanceMatrix.needsUpdate = true;
+      scene.add(nsWalk);
+    }
+
+    // Eastbound (+X, south half) & Westbound (-X, north half) arterial stop lines
+    const ebStopLine = new THREE.Mesh(halfStopGeo, stopLineMat);
+    ebStopLine.position.set(jx - STOP_LINE_OFFSET, 0.098, trackZ + ROAD_WIDTH * 0.25);
+    const wbStopLine = new THREE.Mesh(halfStopGeo, stopLineMat);
+    wbStopLine.position.set(jx + STOP_LINE_OFFSET, 0.098, trackZ - ROAD_WIDTH * 0.25);
+    // Southbound (+Z, left lane) & Northbound (-Z, right lane) cross-street stop lines
+    const sbStopLine = new THREE.Mesh(nsStopGeo, stopLineMat);
+    sbStopLine.position.set(jx - 1.55, 0.098, trackZ - ROAD_WIDTH / 2 - 1.6);
+    const nbStopLine = new THREE.Mesh(nsStopGeo, stopLineMat);
+    nbStopLine.position.set(jx + 1.55, 0.098, trackZ + ROAD_WIDTH / 2 + 1.6);
+    scene.add(ebStopLine, wbStopLine, sbStopLine, nbStopLine);
 
     const leftPillar = new THREE.Mesh(pillarGeo, steelMat);
     leftPillar.position.set(jx - 3.2, 2.7, trackZ - ROAD_WIDTH / 2 - 0.8);
@@ -428,7 +484,7 @@ function buildRoadway(
     groundPool.position.set(jx, 0.115, trackZ);
     scene.add(groundPool);
 
-    const heatGeo = new THREE.BoxGeometry(1.0, 0.45, ROAD_WIDTH + 0.45);
+    const heatGeo = new THREE.BoxGeometry(1.0, 0.42, ROAD_WIDTH * 0.48);
     const heatMat = new THREE.MeshBasicMaterial({
       color: 0xf59e0b,
       transparent: true,
@@ -437,7 +493,7 @@ function buildRoadway(
       depthWrite: false,
     });
     const heatMesh = new THREE.Mesh(heatGeo, heatMat);
-    heatMesh.position.set(jx - STOP_LINE_OFFSET - 5, 0.25, trackZ);
+    heatMesh.position.set(jx - STOP_LINE_OFFSET - 5, 0.24, trackZ + 1.9);
     heatMesh.visible = false;
     scene.add(heatMesh);
 
@@ -451,7 +507,100 @@ function buildRoadway(
     };
   }
 
-  return rigs;
+  return { rigs, curbMat };
+}
+
+function buildCrossStreets(scene: THREE.Scene): void {
+  const crossRoadGeo = new THREE.BoxGeometry(6.8, 0.1, 62.0);
+  const crossRoadMat = new THREE.MeshStandardMaterial({
+    color: 0x0b1324,
+    roughness: 0.88,
+    metalness: 0.14,
+  });
+  const nsDashGeo = new THREE.PlaneGeometry(0.16, 2.0);
+  nsDashGeo.rotateX(-Math.PI / 2);
+  const nsDashMat = new THREE.MeshBasicMaterial({
+    color: 0xfbbf24,
+    transparent: true,
+    opacity: 0.45,
+  });
+
+  for (const jid of JUNCTION_ORDER) {
+    const jx = metersToWorldX(JUNCTION_METERS[jid]);
+    const road = new THREE.Mesh(crossRoadGeo, crossRoadMat);
+    road.position.set(jx, 0.01, 0);
+    scene.add(road);
+
+    for (let zPos = -29; zPos <= 29; zPos += 4.2) {
+      const insideBase = Math.abs(zPos - Z_BASELINE) < 4.5;
+      const insideAegis = Math.abs(zPos - Z_AEGISFLOW) < 4.5;
+      if (insideBase || insideAegis) {
+        continue;
+      }
+      const dash = new THREE.Mesh(nsDashGeo, nsDashMat);
+      dash.position.set(jx, 0.068, zPos);
+      scene.add(dash);
+    }
+  }
+}
+
+function createWestboundPool(trackZ: number, seedOffset: number): WestboundAgent[] {
+  const kinds: readonly VehicleKind[] = ["car", "moto", "auto", "car", "moto", "bus", "car", "auto"];
+  const lanes = [trackZ - 1.25, trackZ - 2.65];
+  const agents: WestboundAgent[] = [];
+  for (let laneIdx = 0; laneIdx < lanes.length; laneIdx += 1) {
+    const countPerLane = 8;
+    const step = CORRIDOR_WORLD_SPAN / countPerLane;
+    for (let i = 0; i < countPerLane; i += 1) {
+      const kind = kinds[(i + laneIdx * 3 + seedOffset) % kinds.length];
+      const baseSpeed =
+        kind === "moto" ? 9.6 : kind === "bus" ? 6.8 : kind === "auto" ? 7.6 : 8.8;
+      agents.push({
+        kind,
+        x: WORLD_X_MIN + ((i * step + laneIdx * 11 + seedOffset * 5) % CORRIDOR_WORLD_SPAN),
+        z: lanes[laneIdx],
+        speed: baseSpeed * 0.75,
+        cruiseSpeed: baseSpeed + ((i % 3) * 0.45),
+        halfLen: VEHICLE_HALF_LEN[kind],
+      });
+    }
+  }
+  return agents;
+}
+
+function createCrossStreetPool(): CrossStreetAgent[] {
+  const kinds: readonly VehicleKind[] = ["car", "auto", "moto", "car"];
+  const tracks: readonly { track: "baseline" | "aegisflow"; trackZ: number }[] = [
+    { track: "baseline", trackZ: Z_BASELINE },
+    { track: "aegisflow", trackZ: Z_AEGISFLOW },
+  ];
+  const agents: CrossStreetAgent[] = [];
+  for (const { track, trackZ } of tracks) {
+    for (let jIdx = 0; jIdx < JUNCTION_ORDER.length; jIdx += 1) {
+      const jid = JUNCTION_ORDER[jIdx];
+      const jx = metersToWorldX(JUNCTION_METERS[jid]);
+      for (const dir of [1, -1] as const) {
+        const laneX = dir === 1 ? jx - 1.55 : jx + 1.55;
+        for (let i = 0; i < 4; i += 1) {
+          const kind = kinds[(i + jIdx + (dir === 1 ? 0 : 2)) % kinds.length];
+          const cruiseSpeed = kind === "moto" ? 7.6 : kind === "auto" ? 6.4 : 7.0;
+          const zStart = trackZ - 13.5 + i * 7.2 + (dir === 1 ? 0 : 2.1);
+          agents.push({
+            kind,
+            x: laneX,
+            z: zStart,
+            dir,
+            speed: cruiseSpeed * 0.5,
+            cruiseSpeed,
+            halfLen: VEHICLE_HALF_LEN[kind],
+            junctionId: jid,
+            track,
+          });
+        }
+      }
+    }
+  }
+  return agents;
 }
 
 function buildCitySkyline(scene: THREE.Scene): void {
@@ -695,9 +844,16 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
     scene.add(grid);
 
     buildCitySkyline(scene);
+    buildCrossStreets(scene);
 
-    const baselineRigs = buildRoadway(scene, Z_BASELINE, 0xe11d48);
-    const aegisflowRigs = buildRoadway(scene, Z_AEGISFLOW, 0x22d3ee);
+    const baselineRoad = buildRoadway(scene, Z_BASELINE, 0xe11d48);
+    const aegisflowRoad = buildRoadway(scene, Z_AEGISFLOW, 0x22d3ee);
+    const baselineRigs = baselineRoad.rigs;
+    const aegisflowRigs = aegisflowRoad.rigs;
+
+    const westboundBaseline = createWestboundPool(Z_BASELINE, 1);
+    const westboundAegisflow = createWestboundPool(Z_AEGISFLOW, 4);
+    const crossStreetAgents = createCrossStreetPool();
 
     const baseAmbulance = createAmbulanceRig(0xf43f5e);
     const aegisAmbulance = createAmbulanceRig(0x22d3ee);
@@ -814,19 +970,19 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
       ref: { readonly current: HTMLDivElement | null };
       worldPos: THREE.Vector3;
     }> = [
-      {
-        ref: labelJaRef,
-        worldPos: new THREE.Vector3(metersToWorldX(0), 9.85, 0),
-      },
-      {
-        ref: labelJbRef,
-        worldPos: new THREE.Vector3(metersToWorldX(300), 9.85, 0),
-      },
-      {
-        ref: labelJcRef,
-        worldPos: new THREE.Vector3(metersToWorldX(600), 9.85, 0),
-      },
-    ];
+        {
+          ref: labelJaRef,
+          worldPos: new THREE.Vector3(metersToWorldX(0), 9.85, 0),
+        },
+        {
+          ref: labelJbRef,
+          worldPos: new THREE.Vector3(metersToWorldX(300), 9.85, 0),
+        },
+        {
+          ref: labelJcRef,
+          worldPos: new THREE.Vector3(metersToWorldX(600), 9.85, 0),
+        },
+      ];
 
     let rafId = 0;
     let lastTime = performance.now();
@@ -849,10 +1005,13 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
       let brakeCount = 0;
 
       const addVehicleCabAndLights = (
-        kind: "moto" | "auto" | "car" | "bus",
+        kind: VehicleKind,
         x: number,
         z: number,
-        bodyY: number
+        bodyY: number,
+        cosY: number,
+        sinY: number,
+        yawRad: number
       ): void => {
         const dimensions = {
           moto: { length: 0.95, width: 0.42, roofY: 0.65 },
@@ -860,8 +1019,10 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
           car: { length: 1.85, width: 0.95, roofY: 0.84 },
           bus: { length: 4.1, width: 1.16, roofY: 1.48 },
         }[kind];
+        dummy.rotation.set(0, yawRad, 0);
         if (roofCount < MAX_VEHICLES_PER_CLASS * 4) {
-          dummy.position.set(x + dimensions.length * 0.08, dimensions.roofY, z);
+          const lx = dimensions.length * 0.08;
+          dummy.position.set(x + lx * cosY, dimensions.roofY, z - lx * sinY);
           dummy.scale.set(
             dimensions.length / 1.3,
             1,
@@ -871,14 +1032,16 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
           roofInst.setMatrixAt(roofCount, dummy.matrix);
           roofCount += 1;
         }
+        const hlX = dimensions.length / 2 - 0.08;
         for (const side of [-1, 1]) {
           if (headlightCount >= MAX_VEHICLES_PER_CLASS * 8) {
             break;
           }
+          const hlZ = side * dimensions.width * 0.3;
           dummy.position.set(
-            x + dimensions.length / 2 - 0.08,
+            x + hlX * cosY + hlZ * sinY,
             bodyY,
-            z + side * dimensions.width * 0.3
+            z - hlX * sinY + hlZ * cosY
           );
           dummy.scale.copy(unitScale);
           dummy.updateMatrix();
@@ -888,19 +1051,26 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
       };
 
       const appendVehicle = (
-        kind: "moto" | "auto" | "car" | "bus",
+        kind: VehicleKind,
         x: number,
-        z: number
+        z: number,
+        yawRad = 0
       ): void => {
+        const cosY = Math.cos(yawRad);
+        const sinY = Math.sin(yawRad);
+        dummy.rotation.set(0, yawRad, 0);
+
         if (kind === "moto" && motoCount < MAX_VEHICLES_PER_CLASS) {
           dummy.position.set(x, 0.36, z);
           dummy.scale.copy(unitScale);
           dummy.updateMatrix();
           motoInst.setMatrixAt(motoCount, dummy.matrix);
           motoCount += 1;
-          addVehicleCabAndLights(kind, x, z, 0.36);
+          addVehicleCabAndLights(kind, x, z, 0.36, cosY, sinY, yawRad);
           if (brakeCount < MAX_VEHICLES_PER_CLASS * 4) {
-            dummy.position.set(x - 0.5, 0.35, z);
+            dummy.rotation.set(0, yawRad, 0);
+            dummy.position.set(x - 0.5 * cosY, 0.35, z + 0.5 * sinY);
+            dummy.scale.copy(unitScale);
             dummy.updateMatrix();
             brakeInst.setMatrixAt(brakeCount, dummy.matrix);
             brakeCount += 1;
@@ -911,9 +1081,11 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
           dummy.updateMatrix();
           autoInst.setMatrixAt(autoCount, dummy.matrix);
           autoCount += 1;
-          addVehicleCabAndLights(kind, x, z, 0.5);
+          addVehicleCabAndLights(kind, x, z, 0.5, cosY, sinY, yawRad);
           if (brakeCount < MAX_VEHICLES_PER_CLASS * 4) {
-            dummy.position.set(x - 0.63, 0.45, z);
+            dummy.rotation.set(0, yawRad, 0);
+            dummy.position.set(x - 0.63 * cosY, 0.45, z + 0.63 * sinY);
+            dummy.scale.copy(unitScale);
             dummy.updateMatrix();
             brakeInst.setMatrixAt(brakeCount, dummy.matrix);
             brakeCount += 1;
@@ -924,9 +1096,11 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
           dummy.updateMatrix();
           carInst.setMatrixAt(carCount, dummy.matrix);
           carCount += 1;
-          addVehicleCabAndLights(kind, x, z, 0.55);
+          addVehicleCabAndLights(kind, x, z, 0.55, cosY, sinY, yawRad);
           if (brakeCount < MAX_VEHICLES_PER_CLASS * 4) {
-            dummy.position.set(x - 0.96, 0.44, z);
+            dummy.rotation.set(0, yawRad, 0);
+            dummy.position.set(x - 0.96 * cosY, 0.44, z + 0.96 * sinY);
+            dummy.scale.copy(unitScale);
             dummy.updateMatrix();
             brakeInst.setMatrixAt(brakeCount, dummy.matrix);
             brakeCount += 1;
@@ -937,9 +1111,11 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
           dummy.updateMatrix();
           busInst.setMatrixAt(busCount, dummy.matrix);
           busCount += 1;
-          addVehicleCabAndLights(kind, x, z, 0.8);
+          addVehicleCabAndLights(kind, x, z, 0.8, cosY, sinY, yawRad);
           if (brakeCount < MAX_VEHICLES_PER_CLASS * 4) {
-            dummy.position.set(x - 2.08, 0.56, z);
+            dummy.rotation.set(0, yawRad, 0);
+            dummy.position.set(x - 2.08 * cosY, 0.56, z + 2.08 * sinY);
+            dummy.scale.copy(unitScale);
             dummy.updateMatrix();
             brakeInst.setMatrixAt(brakeCount, dummy.matrix);
             brakeCount += 1;
@@ -952,7 +1128,8 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
         states: ABFrameSnapshot["baseline"]["states"],
         trackZ: number
       ): void => {
-        const sublanes = [trackZ - 2.1, trackZ, trackZ + 2.1];
+        // Dedicated Eastbound (+X) half of road cleanly separated from Westbound (-X) lanes
+        const sublanes = [trackZ + 1.05, trackZ + 1.95, trackZ + 2.85];
         for (const jid of JUNCTION_ORDER) {
           const rig = rigs[jid];
           const pkt = states[jid];
@@ -1001,7 +1178,7 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
               let step = 0;
               while (cursor < queueWorldLen - 0.8) {
                 const selector = ((step * 0.37 + laneIdx * 0.23) % 1 + 1) % 1;
-                let kind: "moto" | "auto" | "car" | "bus" = "bus";
+                let kind: VehicleKind = "bus";
                 let spacing = 4.9;
                 if (selector < motoShare) {
                   kind = "moto";
@@ -1014,12 +1191,151 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
                   spacing = 2.9;
                 }
                 const worldX = stopLineX - cursor - spacing * 0.45;
-                appendVehicle(kind, worldX, sublanes[laneIdx]);
+                appendVehicle(kind, worldX, sublanes[laneIdx], 0);
                 cursor += spacing;
                 step += 1;
               }
             }
           }
+        }
+      };
+
+      const stepWestboundTraffic = (
+        pool: WestboundAgent[],
+        states: ABFrameSnapshot["baseline"]["states"] | null
+      ): void => {
+        for (let idx = 0; idx < pool.length; idx += 1) {
+          const agent = pool[idx];
+          let targetSpeed = agent.cruiseSpeed;
+
+          if (states !== null) {
+            for (const jid of JUNCTION_ORDER) {
+              if (states[jid].active_phase === "EW_GREEN") {
+                continue;
+              }
+              const wbStopX = metersToWorldX(JUNCTION_METERS[jid]) + STOP_LINE_OFFSET;
+              const frontX = agent.x - agent.halfLen;
+              const distToStop = frontX - wbStopX;
+              if (distToStop >= 0.0 && distToStop <= 17.5) {
+                const brakeSpeed =
+                  distToStop <= 0.45
+                    ? 0
+                    : Math.min(agent.cruiseSpeed, Math.max(0.6, distToStop * 0.85));
+                targetSpeed = Math.min(targetSpeed, brakeSpeed);
+              }
+            }
+          }
+
+          for (let j = 0; j < pool.length; j += 1) {
+            if (j === idx || Math.abs(pool[j].z - agent.z) > 0.25) {
+              continue;
+            }
+            const lead = pool[j];
+            const rawGap =
+              (agent.x - agent.halfLen - (lead.x + lead.halfLen) + CORRIDOR_WORLD_SPAN) %
+              CORRIDOR_WORLD_SPAN;
+            if (rawGap > 0 && rawGap < 12.0) {
+              const safeGap = 1.35;
+              if (rawGap <= safeGap) {
+                targetSpeed = 0;
+              } else {
+                const followCap = Math.min(
+                  lead.speed + (rawGap - safeGap) * 1.4,
+                  (rawGap - safeGap) * 1.8
+                );
+                targetSpeed = Math.min(targetSpeed, Math.max(0, followCap));
+              }
+            }
+          }
+
+          const accelRate = targetSpeed < agent.speed ? 7.5 : 4.2;
+          agent.speed = THREE.MathUtils.lerp(
+            agent.speed,
+            targetSpeed,
+            Math.min(1, dt * accelRate)
+          );
+          agent.x -= agent.speed * dt;
+          if (agent.x < WORLD_X_MIN) {
+            agent.x += CORRIDOR_WORLD_SPAN;
+          }
+          appendVehicle(agent.kind, agent.x, agent.z, Math.PI);
+        }
+      };
+
+      const stepCrossStreetTraffic = (
+        baseStates: ABFrameSnapshot["baseline"]["states"] | null,
+        aegisStates: ABFrameSnapshot["baseline"]["states"] | null
+      ): void => {
+        const zoneSpan = 28.0;
+        for (let idx = 0; idx < crossStreetAgents.length; idx += 1) {
+          const agent = crossStreetAgents[idx];
+          const trackZ = agent.track === "baseline" ? Z_BASELINE : Z_AEGISFLOW;
+          const zMin = trackZ - 14.0;
+          const zMax = trackZ + 14.0;
+          const activeStates =
+            agent.track === "baseline" ? baseStates : aegisStates;
+          const phase = activeStates ? activeStates[agent.junctionId].active_phase : "NS_GREEN";
+
+          let targetSpeed = agent.cruiseSpeed;
+          if (phase !== "NS_GREEN") {
+            const stopZ =
+              agent.dir === 1
+                ? trackZ - ROAD_WIDTH / 2 - 1.6
+                : trackZ + ROAD_WIDTH / 2 + 1.6;
+            const frontZ = agent.z + agent.dir * agent.halfLen;
+            const distToStop = (stopZ - frontZ) * agent.dir;
+            if (distToStop >= 0.0 && distToStop <= 9.5) {
+              targetSpeed =
+                distToStop <= 0.35
+                  ? 0
+                  : Math.min(agent.cruiseSpeed, Math.max(0.5, distToStop * 1.1));
+            }
+          }
+
+          for (let j = 0; j < crossStreetAgents.length; j += 1) {
+            if (j === idx) {
+              continue;
+            }
+            const other = crossStreetAgents[j];
+            if (
+              other.track !== agent.track ||
+              other.junctionId !== agent.junctionId ||
+              other.dir !== agent.dir
+            ) {
+              continue;
+            }
+            const centerDelta =
+              ((other.z - agent.z) * agent.dir + zoneSpan) % zoneSpan;
+            const gap = centerDelta - agent.halfLen - other.halfLen;
+            if (gap >= -0.4 && gap < 8.5) {
+              const minGap = 1.05;
+              if (gap <= minGap) {
+                targetSpeed = 0;
+              } else {
+                targetSpeed = Math.min(targetSpeed, Math.max(0, (gap - minGap) * 1.9));
+              }
+            }
+          }
+
+          const accelRate = targetSpeed < agent.speed ? 8.0 : 4.6;
+          agent.speed = THREE.MathUtils.lerp(
+            agent.speed,
+            targetSpeed,
+            Math.min(1, dt * accelRate)
+          );
+          agent.z += agent.dir * agent.speed * dt;
+          if (agent.dir === 1 && agent.z > zMax) {
+            agent.z -= zoneSpan;
+          } else if (agent.dir === -1 && agent.z < zMin) {
+            agent.z += zoneSpan;
+          }
+
+          appendVehicle(
+            agent.kind,
+            agent.x,
+            agent.z,
+            agent.dir === 1 ? -Math.PI / 2 : Math.PI / 2
+          );
         }
       };
 
@@ -1031,7 +1347,7 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
       ): void => {
         const targetX = metersToWorldX(posM);
         rig.displayX = THREE.MathUtils.lerp(rig.displayX, targetX, smoothAlpha);
-        rig.group.position.set(rig.displayX, 0, trackZ);
+        rig.group.position.set(rig.displayX, 0, trackZ + 1.75);
 
         const flashPhase = Math.floor(elapsedS * 8) % 2 === 0;
         rig.redBeaconMat.emissiveIntensity = flashPhase ? 3.2 : 0.25;
@@ -1052,13 +1368,18 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
         }
       };
 
-      const updateApiArcs = (pulses: ApiPulsePacket[]): void => {
+      const updateApiArcs = (
+        pulses: ApiPulsePacket[],
+        faultActive: boolean
+      ): void => {
         for (const arc of apiArcs) {
-          const matching = pulses.find(
-            (p) =>
-              (p.from === arc.from && p.to === arc.to) ||
-              (p.from === arc.to && p.to === arc.from)
-          );
+          const matching = faultActive
+            ? undefined
+            : pulses.find(
+              (p) =>
+                (p.from === arc.from && p.to === arc.to) ||
+                (p.from === arc.to && p.to === arc.from)
+            );
           if (matching) {
             const isBackpressure =
               matching.type === "SPILLBACK_METERING_BACKPRESSURE";
@@ -1077,10 +1398,11 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
               orb.position.copy(arc.curve.getPointAt(t));
             });
           } else {
-            arc.tubeMat.color.setHex(0x22d3ee);
-            arc.tubeMat.emissive.setHex(0x22d3ee);
-            arc.tubeMat.emissiveIntensity = 0.25;
-            arc.tubeMat.opacity = 0.16;
+            const idleHex = faultActive ? 0xf59e0b : 0x22d3ee;
+            arc.tubeMat.color.setHex(idleHex);
+            arc.tubeMat.emissive.setHex(idleHex);
+            arc.tubeMat.emissiveIntensity = faultActive ? 0.2 : 0.25;
+            arc.tubeMat.opacity = faultActive ? 0.14 : 0.16;
             for (const orb of arc.orbs) {
               orb.visible = false;
             }
@@ -1088,9 +1410,22 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
         }
       };
 
+      const faultActive = Boolean(snapshot?.ai_fault_active);
+      const aegisCurbHex = faultActive ? 0xf59e0b : 0x22d3ee;
+      aegisflowRoad.curbMat.color.setHex(aegisCurbHex);
+      aegisflowRoad.curbMat.emissive.setHex(aegisCurbHex);
+      aegisflowRoad.curbMat.emissiveIntensity = faultActive ? 1.55 : 1.45;
+
       if (snapshot !== null) {
         updateTrackVisuals(baselineRigs, snapshot.baseline.states, Z_BASELINE);
         updateTrackVisuals(aegisflowRigs, snapshot.aegisflow.states, Z_AEGISFLOW);
+
+        stepWestboundTraffic(westboundBaseline, snapshot.baseline.states);
+        stepWestboundTraffic(westboundAegisflow, snapshot.aegisflow.states);
+        stepCrossStreetTraffic(
+          snapshot.baseline.states,
+          snapshot.aegisflow.states
+        );
 
         updateAmbulance(
           baseAmbulance,
@@ -1105,11 +1440,14 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
           Z_AEGISFLOW
         );
 
-        updateApiArcs(snapshot.aegisflow.active_api_packets);
+        updateApiArcs(snapshot.aegisflow.active_api_packets, faultActive);
       } else {
+        stepWestboundTraffic(westboundBaseline, null);
+        stepWestboundTraffic(westboundAegisflow, null);
+        stepCrossStreetTraffic(null, null);
         updateAmbulance(baseAmbulance, -180, false, Z_BASELINE);
         updateAmbulance(aegisAmbulance, -180, false, Z_AEGISFLOW);
-        updateApiArcs([]);
+        updateApiArcs([], false);
       }
 
       motoInst.count = motoCount;
@@ -1306,12 +1644,26 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
 
       </div>
 
+      {frame?.ai_fault_active ? (
+        <div className="pointer-events-none absolute left-3 top-14 z-10 inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-amber-400/75 bg-amber-950/90 px-3 py-1 font-mono text-[10px] font-bold tracking-wider text-amber-200 shadow-[0_0_18px_rgba(245,158,11,0.35)] backdrop-blur-md">
+          <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+          WATCHDOG FAIL-SAFE · MUNICIPAL FIXED-TIME ACTIVE
+        </div>
+      ) : null}
+
       <div className="pointer-events-none absolute bottom-3 left-3 flex flex-col gap-1.5">
         <span className="w-fit whitespace-nowrap rounded-lg border border-rose-500/45 bg-rose-950/85 px-2.5 py-1 font-sans text-[10px] font-bold tracking-wide text-rose-200 shadow-[0_0_12px_rgba(244,63,94,0.16)] backdrop-blur">
           TRACK A · BASELINE EVP
         </span>
-        <span className="w-fit whitespace-nowrap rounded-lg border border-cyan-400/45 bg-cyan-950/85 px-2.5 py-1 font-sans text-[10px] font-bold tracking-wide text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.16)] backdrop-blur">
-          TRACK B · AEGISFLOW v2.0
+        <span
+          className={`w-fit whitespace-nowrap rounded-lg border px-2.5 py-1 font-sans text-[10px] font-bold tracking-wide backdrop-blur ${frame?.ai_fault_active
+              ? "border-amber-400/60 bg-amber-950/85 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.22)]"
+              : "border-cyan-400/45 bg-cyan-950/85 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.16)]"
+            }`}
+        >
+          {frame?.ai_fault_active
+            ? "TRACK B · FIXED-TIME FAIL-SAFE"
+            : "TRACK B · AEGISFLOW v2.0"}
         </span>
       </div>
 
@@ -1337,11 +1689,10 @@ export function Corridor3DTwin({ frame }: Corridor3DTwinProps) {
               key={id}
               type="button"
               onClick={() => handleSelectPreset(id)}
-              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 font-sans text-[9px] font-medium transition-colors sm:px-2 sm:text-[10px] ${
-                cameraPreset === id
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 font-sans text-[9px] font-medium transition-colors sm:px-2 sm:text-[10px] ${cameraPreset === id
                   ? "bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/50"
                   : "text-slate-300 hover:bg-slate-800/80 hover:text-white"
-              }`}
+                }`}
             >
               <Icon className="h-3 w-3" />
               {label}

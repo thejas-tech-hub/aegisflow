@@ -1,11 +1,13 @@
 import { useState } from "react";
 import {
+  AlertTriangle,
   BarChart3,
   Box,
   Map as MapIcon,
   Pause,
   Play,
   RotateCcw,
+  ShieldCheck,
   Siren,
   SkipForward,
 } from "lucide-react";
@@ -65,6 +67,7 @@ export function App() {
     shieldEvents,
     connectionStatus,
     isRunning,
+    aiFaultActive,
     scenario,
     speedMultiplier,
     actionError,
@@ -75,6 +78,7 @@ export function App() {
     setScenario,
     setSpeed,
     injectEv,
+    toggleFault,
     runBenchmark,
   } = useCorridorSocket();
 
@@ -202,6 +206,29 @@ export function App() {
 
               <button
                 type="button"
+                onClick={() => void toggleFault()}
+                aria-pressed={aiFaultActive}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-all ${
+                  aiFaultActive
+                    ? "border-amber-400 bg-amber-500/30 text-amber-100 shadow-[0_0_18px_rgba(245,158,11,0.4)] hover:bg-amber-500/40"
+                    : "border-amber-400/60 bg-amber-500/15 text-amber-200 shadow-[0_0_14px_rgba(245,158,11,0.16)] hover:bg-amber-500/25"
+                }`}
+              >
+                {aiFaultActive ? (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5 text-amber-200" />
+                    Restore AI
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
+                    Simulate AI Fault
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setBenchmarkOpen(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.16)] hover:bg-cyan-500/25"
               >
@@ -241,7 +268,11 @@ export function App() {
 
               {/* Main Cockpit Row: 8-Col 3D Digital Twin + 4-Col Live Corridor Insights */}
               <section className="grid grid-cols-1 gap-4 xl:h-[340px] xl:grid-cols-12">
-                <div className="glass-card-cyan flex flex-col gap-2 rounded-xl border p-2.5 xl:col-span-8 xl:min-h-0">
+                <div
+                  className={`${
+                    aiFaultActive ? "glass-card-amber" : "glass-card-cyan"
+                  } flex flex-col gap-2 rounded-xl border p-2.5 xl:col-span-8 xl:min-h-0`}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                     <div>
                       <h2 className="font-sans text-sm font-semibold tracking-tight text-slate-100">

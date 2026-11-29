@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict
 
-from backend.state_hub import CorridorStateHub, SpeedMultiplier
+from backend.state_hub import ControlMode, CorridorStateHub, SpeedMultiplier
 from backend.vision_service import VisionStreamService
 from orchestrator.corridor_physics import ScenarioPreset
 from schemas.contracts import (
@@ -29,6 +29,7 @@ SimControlAction = Literal[
     "set_scenario",
     "set_speed",
     "inject_ev",
+    "toggle_fault",
 ]
 
 
@@ -67,6 +68,8 @@ class SimControlResponse(BaseModel):
 
     status: str
     is_running: bool
+    ai_fault_active: bool
+    control_mode: ControlMode
     scenario: ScenarioPreset
     speed_multiplier: SpeedMultiplier
     tick: int
@@ -192,12 +195,21 @@ async def control_simulation(body: SimControlRequest) -> SimControlResponse:
     elif action == "inject_ev":
         await hub.inject_ev_alert_at_ja()
         msg = "Injected manual/CCTV EV alert approaching J_A."
+    elif action == "toggle_fault":
+        fault_on = await hub.toggle_fault()
+        msg = (
+            "AI/Comms fault injected -> Track B routed to FAILSAFE_FIXED_TIME."
+            if fault_on
+            else "Autonomous AEGISFLOW_AUTONOMOUS orchestration restored."
+        )
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
 
     return SimControlResponse(
         status="ok",
         is_running=hub.is_running,
+        ai_fault_active=hub.ai_fault_active,
+        control_mode=hub.control_mode,
         scenario=hub.scenario,
         speed_multiplier=hub.speed_multiplier,
         tick=hub.runner.baseline_sim.tick,

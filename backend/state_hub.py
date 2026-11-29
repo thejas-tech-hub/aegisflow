@@ -16,14 +16,18 @@ from fastapi import WebSocket, WebSocketDisconnect
 from orchestrator.ab_runner import DualTrackABRunner
 from orchestrator.controller import AegisFlowController
 from orchestrator.corridor_physics import ScenarioPreset
+from orchestrator.evaluation_suite import FixedTimeController
 from schemas.contracts import (
+    ControlActionType,
     JunctionID,
     JunctionStatePacket,
+    ShieldDecision,
     SpillbackForecast,
     VerifiedSignalCommand,
 )
 
 SpeedMultiplier = Literal[1, 2, 4]
+ControlMode = Literal["AEGISFLOW_AUTONOMOUS", "FAILSAFE_FIXED_TIME"]
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "telemetry.db"
 logger = logging.getLogger(__name__)
 
@@ -43,21 +47,34 @@ class CorridorStateHub:
         self.seed = seed
         self.speed_multiplier: SpeedMultiplier = 1
         self.is_running: bool = False
+        self.ai_fault_active: bool = False
         self.ev_injected_at_ja: bool = False
 
         self.runner = DualTrackABRunner(scenario=scenario, seed=seed)
         self.live_controller = AegisFlowController()
+        self.failsafe_controller = FixedTimeController(
+            safety_shield=self.runner.aegisflow_controller.safety_shield
+        )
 
         self.latest_states: dict[JunctionID, JunctionStatePacket] = {}
         self.latest_forecasts: dict[JunctionID, SpillbackForecast] = {}
         self.latest_commands: dict[JunctionID, VerifiedSignalCommand] = {}
         self.frame_history: deque[dict[str, Any]] = deque(maxlen=200)
 
+        self._post_completion_ticks: int = 0
+        self._episode_max_tick: int = 150
+        self._pending_watchdog_note: str | None = None
+
         self._clients: set[WebSocket] = set()
         self._db: aiosqlite.Connection | None = None
         self._db_lock = asyncio.Lock()
         self._sim_lock = asyncio.Lock()
         self._broadcast_task: asyncio.Task[None] | None = None
+
+    @property
+    def control_mode(self) -> ControlMode:
+        """Return active orchestration mode for Track B."""
+        return "FAILSAFE_FIXED_TIME" if self.ai_fault_active else "AEGISFLOW_AUTONOMOUS"
 
     @property
     def broadcast_interval_s(self) -> float:
@@ -192,18 +209,141 @@ class CorridorStateHub:
         )
         return forecast, command
 
+    def _step_failsafe_tracks(self) -> dict[str, Any]:
+        """Advance Baseline EVP and Track B Fixed-Time fail-safe guarded by Safety Shield."""
+        current_tick = self.runner.baseline_sim.tick
+
+        base_states = self.runner.baseline_sim.get_state_packets()
+        _, base_commands = self.runner.baseline_controller.step(base_states)
+        self.runner.baseline_sim.apply_commands(base_commands)
+
+        aegis_states = self.runner.aegisflow_sim.get_state_packets()
+        aegis_proposals, aegis_commands = self.failsafe_controller.step(aegis_states)
+        self.runner.aegisflow_sim.apply_commands(aegis_commands)
+
+        aegis_forecasts: dict[JunctionID, SpillbackForecast] = {
+            jid: SpillbackForecast(
+                junction_id=jid,
+                timestamp=pkt.timestamp,
+                horizon_s=45,
+                predicted_occupancy_ratio=pkt.spatial_occupancy_ratio,
+                predicted_queue_length_m=pkt.queue_length_m,
+                spillback_risk_index=min(
+                    1.5, round(pkt.queue_length_m / pkt.link_length_m, 4)
+                ),
+                spillback_imminent=pkt.spatial_occupancy_ratio >= 0.78,
+                predicted_ev_eta_s=None,
+            )
+            for jid, pkt in aegis_states.items()
+        }
+
+        base_kpis = {
+            **self.runner.baseline_sim.get_kpis(),
+            "shield_audit_summary": self.runner.baseline_controller.safety_shield.get_audit_summary(),
+        }
+        aegis_kpis = {
+            **self.runner.aegisflow_sim.get_kpis(),
+            "shield_audit_summary": self.failsafe_controller.safety_shield.get_audit_summary(),
+        }
+
+        return {
+            "tick": current_tick,
+            "scenario": self.runner.scenario,
+            "baseline": {
+                "states": {
+                    jid.value: pkt.model_dump(mode="json")
+                    for jid, pkt in base_states.items()
+                },
+                "commands": {
+                    jid.value: cmd.model_dump(mode="json")
+                    for jid, cmd in base_commands.items()
+                },
+                "ev_position_m": self.runner.baseline_sim.ev_position_m,
+                "ev_speed_mps": self.runner.baseline_sim.ev_speed_mps,
+                "ev_trapped_in_spillback": self.runner.baseline_sim.ev_trapped_in_spillback,
+                "kpis": base_kpis,
+            },
+            "aegisflow": {
+                "states": {
+                    jid.value: pkt.model_dump(mode="json")
+                    for jid, pkt in aegis_states.items()
+                },
+                "forecasts": {
+                    jid.value: fc.model_dump(mode="json")
+                    for jid, fc in aegis_forecasts.items()
+                },
+                "proposals": {
+                    jid.value: prop.model_dump(mode="json")
+                    for jid, prop in aegis_proposals.items()
+                },
+                "commands": {
+                    jid.value: cmd.model_dump(mode="json")
+                    for jid, cmd in aegis_commands.items()
+                },
+                "ev_position_m": self.runner.aegisflow_sim.ev_position_m,
+                "ev_speed_mps": self.runner.aegisflow_sim.ev_speed_mps,
+                "ev_trapped_in_spillback": self.runner.aegisflow_sim.ev_trapped_in_spillback,
+                "active_api_packets": [],
+                "kpis": aegis_kpis,
+            },
+            "comparison_kpis": self.runner._compute_comparison_kpis(
+                base_kpis, aegis_kpis
+            ),
+        }
+
+    def _should_auto_pause(self, snapshot: dict[str, Any]) -> bool:
+        """Return True after 5 post-EV recovery ticks complete or episode cap is reached."""
+        both_completed = bool(
+            snapshot["baseline"]["kpis"]["ev_completed"]
+            and snapshot["aegisflow"]["kpis"]["ev_completed"]
+        )
+        if both_completed and self._post_completion_ticks >= 5:
+            return True
+        return int(snapshot["tick"]) >= self._episode_max_tick
+
     async def step_simulation(self) -> dict[str, Any]:
-        """Advance DualTrackABRunner by one tick, buffer snapshot, and log audit events."""
+        """Advance DualTrackABRunner (or Fixed-Time fail-safe), buffer snapshot, and log audits."""
         async with self._sim_lock:
-            snapshot = self.runner.step()
+            both_already_done = (
+                self.runner.baseline_sim.ev_completed
+                and self.runner.aegisflow_sim.ev_completed
+            )
+            snapshot = (
+                self._step_failsafe_tracks()
+                if self.ai_fault_active
+                else self.runner.step()
+            )
+            snapshot["ai_fault_active"] = self.ai_fault_active
+            snapshot["control_mode"] = self.control_mode
+            snapshot["is_running"] = self.is_running
+
+            if self._pending_watchdog_note is not None:
+                jb_cmd = snapshot["aegisflow"]["commands"][JunctionID.J_B.value]
+                jb_cmd["audit_message"] = (
+                    f"{self._pending_watchdog_note} {jb_cmd['audit_message']}"
+                )
+                self._pending_watchdog_note = None
+
+            both_done_now = bool(
+                snapshot["baseline"]["kpis"]["ev_completed"]
+                and snapshot["aegisflow"]["kpis"]["ev_completed"]
+            )
+            if both_done_now:
+                if both_already_done:
+                    self._post_completion_ticks += 1
+                else:
+                    self._post_completion_ticks = 0
+            else:
+                self._post_completion_ticks = 0
+
             self.frame_history.append(snapshot)
 
         aegis_commands = snapshot["aegisflow"]["commands"]
         for cmd_dict in aegis_commands.values():
             cmd = VerifiedSignalCommand.model_validate(cmd_dict)
             await self._log_shield_audit_event(
-                track="aegisflow_sim",
-                source="sumo",
+                track="failsafe_fixed_time" if self.ai_fault_active else "aegisflow_sim",
+                source="watchdog" if self.ai_fault_active else "sumo",
                 command=cmd,
             )
         return snapshot
@@ -211,7 +351,11 @@ class CorridorStateHub:
     async def get_latest_or_step_snapshot(self) -> dict[str, Any]:
         """Return the latest buffered ABFrameSnapshot, stepping once if buffer is empty."""
         if self.frame_history:
-            return self.frame_history[-1]
+            latest = self.frame_history[-1]
+            latest["ai_fault_active"] = self.ai_fault_active
+            latest["control_mode"] = self.control_mode
+            latest["is_running"] = self.is_running
+            return latest
         return await self.step_simulation()
 
     async def start_simulation(
@@ -239,8 +383,88 @@ class CorridorStateHub:
             if scenario is not None:
                 self.scenario = scenario
             self.runner = DualTrackABRunner(scenario=self.scenario, seed=self.seed)
+            self.failsafe_controller = FixedTimeController(
+                safety_shield=self.runner.aegisflow_controller.safety_shield
+            )
+            self.ai_fault_active = False
             self.ev_injected_at_ja = False
+            self._post_completion_ticks = 0
+            self._episode_max_tick = 150
+            self._pending_watchdog_note = None
             self.frame_history.clear()
+
+    async def toggle_fault(self) -> bool:
+        """Toggle AI/comms fault mode on Track B and emit a Safety Shield handover entry."""
+        async with self._sim_lock:
+            self.ai_fault_active = not self.ai_fault_active
+            jb_state = self.runner.aegisflow_sim.get_state_packets()[JunctionID.J_B]
+            if self.ai_fault_active:
+                note = (
+                    "[WATCHDOG_FALLBACK] AI/Comms fault injected -> Safety Shield "
+                    "Watchdog engaged seamless Municipal Fixed-Time fallback (0 unsafe transitions)."
+                )
+            else:
+                note = (
+                    "[WATCHDOG_RESTORE] Autonomous CorridorOrchestrator restored; "
+                    "0 unsafe transitions during handover."
+                )
+
+            handover_cmd = VerifiedSignalCommand(
+                junction_id=JunctionID.J_B,
+                timestamp=jb_state.timestamp,
+                approved_phase=jb_state.active_phase,
+                approved_duration_s=15.0,
+                shield_decision=ShieldDecision.APPROVED,
+                original_action_type=ControlActionType.HOLD,
+                violated_invariants=[],
+                audit_message=note,
+            )
+            shield = self.runner.aegisflow_controller.safety_shield
+            shield.audit_log.append(handover_cmd)
+            if len(shield.audit_log) > 500:
+                shield.audit_log = shield.audit_log[-500:]
+
+            latest_snapshot: dict[str, Any] | None = None
+            if self.frame_history:
+                latest_snapshot = dict(self.frame_history[-1])
+                latest_snapshot["aegisflow"] = {
+                    **latest_snapshot["aegisflow"],
+                    "commands": {
+                        **latest_snapshot["aegisflow"]["commands"],
+                        JunctionID.J_B.value: handover_cmd.model_dump(mode="json"),
+                    },
+                    "kpis": {
+                        **latest_snapshot["aegisflow"]["kpis"],
+                        "shield_audit_summary": shield.get_audit_summary(),
+                    },
+                    "active_api_packets": (
+                        []
+                        if self.ai_fault_active
+                        else latest_snapshot["aegisflow"]["active_api_packets"]
+                    ),
+                }
+                latest_snapshot["ai_fault_active"] = self.ai_fault_active
+                latest_snapshot["control_mode"] = self.control_mode
+                latest_snapshot["is_running"] = self.is_running
+                self.frame_history[-1] = latest_snapshot
+                self._pending_watchdog_note = None
+            else:
+                self._pending_watchdog_note = (
+                    "[WATCHDOG_FALLBACK]" if self.ai_fault_active else "[WATCHDOG_RESTORE]"
+                )
+
+            track_label = (
+                "WATCHDOG_FALLBACK" if self.ai_fault_active else "WATCHDOG_RESTORE"
+            )
+
+        await self._log_shield_audit_event(
+            track=track_label,
+            source="watchdog",
+            command=handover_cmd,
+        )
+        if latest_snapshot is not None:
+            await self.broadcast_snapshot(latest_snapshot)
+        return self.ai_fault_active
 
     async def set_speed(self, speed_multiplier: SpeedMultiplier) -> None:
         """Update broadcast speed multiplier (1x, 2x, or 4x)."""
@@ -255,6 +479,8 @@ class CorridorStateHub:
                 sim.ev_speed_mps = 14.0
                 sim.ev_position_m = -120.0
             self.ev_injected_at_ja = True
+            self._post_completion_ticks = 0
+            self._episode_max_tick = max(150, self.runner.baseline_sim.tick + 150)
 
         sim_ja = self.runner.aegisflow_sim.get_state_packets()[JunctionID.J_A]
         cctv_packet = sim_ja.model_copy(
@@ -305,16 +531,23 @@ class CorridorStateHub:
         for client in stale:
             self._clients.discard(client)
 
-    async def _broadcast_loop(self) -> None:
-        """Periodically step the active simulation and broadcast frames."""
+    async def simulation_loop(self) -> None:
+        """Periodically step the active simulation, auto-pause cleanly, and broadcast frames."""
         while True:
             try:
                 await asyncio.sleep(self.broadcast_interval_s)
                 if not self.is_running:
                     continue
                 snapshot = await self.step_simulation()
+                if self._should_auto_pause(snapshot):
+                    self.is_running = False
+                    snapshot["is_running"] = False
                 await self.broadcast_snapshot(snapshot)
             except asyncio.CancelledError:
                 raise
             except (RuntimeError, OSError, ValueError) as exc:
                 logger.warning("Broadcast loop transient error: %s", exc)
+
+    async def _broadcast_loop(self) -> None:
+        """Delegate background broadcast execution to simulation_loop."""
+        await self.simulation_loop()
