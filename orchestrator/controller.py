@@ -19,6 +19,7 @@ from schemas.contracts import (
     VerifiedSignalCommand,
 )
 
+
 _CLEARANCE_NEXT_PHASE: dict[SignalPhase, SignalPhase] = {
     SignalPhase.NS_YELLOW: SignalPhase.ALL_RED_TO_EW,
     SignalPhase.ALL_RED_TO_EW: SignalPhase.EW_GREEN,
