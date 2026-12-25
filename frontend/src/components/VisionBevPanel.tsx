@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Camera, Pause, Play, Radio, Siren } from "lucide-react";
+import { API_BASE_URL } from "../config";
 import type { JunctionStatePacket } from "../types/telemetry";
-
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
 interface VisionSnapshotResponse {
   frame_jpeg_b64: string;

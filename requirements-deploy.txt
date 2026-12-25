@@ -1,0 +1,10 @@
+# Lightweight cloud deployment dependencies for Render (Backend)
+# Excludes heavy local ML/plotting packages (torch, torchvision, ultralytics, supervision, librosa, matplotlib).
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+websockets>=13.0
+aiosqlite>=0.20.0
+numpy>=1.26.0
+scipy>=1.13.0
+opencv-python-headless>=4.9.0

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { API_BASE_URL, WS_CORRIDOR_URL } from "../config";
 import type {
   ABFrameSnapshot,
   BenchmarkSummary,
@@ -13,13 +14,11 @@ import type {
   SpeedMultiplier,
 } from "../types/telemetry";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
-const WS_URL =
-  import.meta.env.VITE_WS_URL ?? "ws://127.0.0.1:8000/ws/corridor";
-
 const MAX_CHART_HISTORY = 120;
 const MAX_SHIELD_EVENTS = 100;
+const RECONNECT_BACKOFF_MS: readonly number[] = [2000, 4000, 6000];
+const HEARTBEAT_INTERVAL_MS = 25000;
+const CLOUD_WAKEUP_NOTICE_MS = 5000;
 const JUNCTIONS: readonly JunctionID[] = ["J_A", "J_B", "J_C"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -44,6 +43,7 @@ export interface UseCorridorSocketResult {
   chartHistory: ChartHistoryPoint[];
   shieldEvents: ShieldEventEntry[];
   connectionStatus: SocketConnectionStatus;
+  isSlowConnecting: boolean;
   isRunning: boolean;
   aiFaultActive: boolean;
   controlMode: ControlMode;
@@ -68,6 +68,7 @@ export function useCorridorSocket(): UseCorridorSocketResult {
   const [shieldEvents, setShieldEvents] = useState<ShieldEventEntry[]>([]);
   const [connectionStatus, setConnectionStatus] =
     useState<SocketConnectionStatus>("reconnecting");
+  const [isSlowConnecting, setIsSlowConnecting] = useState<boolean>(false);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [aiFaultActive, setAiFaultActive] = useState<boolean>(false);
   const [controlMode, setControlMode] = useState<ControlMode>(
@@ -242,8 +243,59 @@ export function useCorridorSocket(): UseCorridorSocketResult {
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let slowConnectTimer: number | null = null;
     let unmounted = false;
-    let retryDelayMs = 1000;
+    let retryAttempt = 0;
+    let awaitingPong = false;
+    let slowNoticeShown = false;
+
+    function clearHeartbeat(): void {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      awaitingPong = false;
+    }
+
+    function startSlowConnectTimer(): void {
+      if (slowNoticeShown || slowConnectTimer !== null || unmounted) {
+        return;
+      }
+      slowConnectTimer = window.setTimeout(() => {
+        slowConnectTimer = null;
+        slowNoticeShown = true;
+        if (!unmounted) {
+          setIsSlowConnecting(true);
+        }
+      }, CLOUD_WAKEUP_NOTICE_MS);
+    }
+
+    function clearSlowConnectTimer(): void {
+      if (slowConnectTimer !== null) {
+        window.clearTimeout(slowConnectTimer);
+        slowConnectTimer = null;
+      }
+      slowNoticeShown = false;
+      if (!unmounted) {
+        setIsSlowConnecting(false);
+      }
+    }
+
+    function scheduleReconnect(): void {
+      if (unmounted || reconnectTimer !== null) {
+        return;
+      }
+      const delayMs =
+        RECONNECT_BACKOFF_MS[
+          Math.min(retryAttempt, RECONNECT_BACKOFF_MS.length - 1)
+        ];
+      retryAttempt = Math.min(retryAttempt + 1, RECONNECT_BACKOFF_MS.length - 1);
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delayMs);
+    }
 
     function connect(): void {
       if (unmounted) {
@@ -252,24 +304,58 @@ export function useCorridorSocket(): UseCorridorSocketResult {
       setConnectionStatus((prev) =>
         prev === "connected" ? "connected" : "reconnecting"
       );
+      startSlowConnectTimer();
 
-      ws = new WebSocket(WS_URL);
+      const socket = new WebSocket(WS_CORRIDOR_URL);
+      ws = socket;
 
-      ws.onopen = () => {
-        if (unmounted) {
+      socket.onopen = () => {
+        if (unmounted || ws !== socket) {
           return;
         }
-        retryDelayMs = 1000;
+        retryAttempt = 0;
+        clearSlowConnectTimer();
         setConnectionStatus("connected");
         setActionError(null);
+
+        clearHeartbeat();
+        heartbeatTimer = window.setInterval(() => {
+          if (
+            unmounted ||
+            ws !== socket ||
+            socket.readyState !== WebSocket.OPEN
+          ) {
+            return;
+          }
+          if (awaitingPong) {
+            socket.close();
+            return;
+          }
+          awaitingPong = true;
+          try {
+            socket.send(JSON.stringify({ type: "ping" }));
+          } catch {
+            socket.close();
+          }
+        }, HEARTBEAT_INTERVAL_MS);
       };
 
-      ws.onmessage = (event: MessageEvent<string>) => {
-        if (unmounted) {
+      socket.onmessage = (event: MessageEvent<string>) => {
+        if (unmounted || ws !== socket) {
           return;
         }
+        awaitingPong = false;
         try {
           const parsed: unknown = JSON.parse(event.data);
+          if (isRecord(parsed) && parsed.type === "pong") {
+            return;
+          }
+          if (isRecord(parsed) && parsed.type === "ping") {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: "pong" }));
+            }
+            return;
+          }
           if (isABFrameSnapshot(parsed)) {
             processFrame(parsed);
           }
@@ -278,21 +364,22 @@ export function useCorridorSocket(): UseCorridorSocketResult {
         }
       };
 
-      ws.onerror = () => {
-        if (!unmounted) {
+      socket.onerror = () => {
+        if (!unmounted && ws === socket) {
           setConnectionStatus("reconnecting");
         }
       };
 
-      ws.onclose = () => {
-        if (unmounted) {
+      socket.onclose = () => {
+        if (ws === socket) {
+          clearHeartbeat();
+        }
+        if (unmounted || ws !== socket) {
           return;
         }
-        setConnectionStatus(retryDelayMs >= 4000 ? "offline" : "reconnecting");
-        reconnectTimer = window.setTimeout(() => {
-          retryDelayMs = Math.min(5000, Math.round(retryDelayMs * 1.5));
-          connect();
-        }, retryDelayMs);
+        setConnectionStatus("reconnecting");
+        startSlowConnectTimer();
+        scheduleReconnect();
       };
     }
 
@@ -300,11 +387,16 @@ export function useCorridorSocket(): UseCorridorSocketResult {
 
     return () => {
       unmounted = true;
+      clearHeartbeat();
+      if (slowConnectTimer !== null) {
+        window.clearTimeout(slowConnectTimer);
+      }
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
       if (ws !== null) {
         ws.close();
+        ws = null;
       }
     };
   }, [processFrame]);
@@ -426,6 +518,7 @@ export function useCorridorSocket(): UseCorridorSocketResult {
     chartHistory,
     shieldEvents,
     connectionStatus,
+    isSlowConnecting,
     isRunning,
     aiFaultActive,
     controlMode,

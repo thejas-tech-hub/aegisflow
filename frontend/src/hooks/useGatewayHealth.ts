@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
+import { API_BASE_URL } from "../config";
 import type { GatewayConnectionState, HealthResponse } from "../types/gateway";
-
-const GATEWAY_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
 interface UseGatewayHealthResult {
   state: GatewayConnectionState;
@@ -30,7 +28,7 @@ export function useGatewayHealth(): UseGatewayHealthResult {
 
     async function checkHealth(): Promise<void> {
       try {
-        const response = await fetch(`${GATEWAY_BASE_URL}/api/v1/health`, {
+        const response = await fetch(`${API_BASE_URL}/api/v1/health`, {
           method: "GET",
           signal: controller.signal,
         });

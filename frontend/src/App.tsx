@@ -51,12 +51,12 @@ const STATUS_PILL: Record<
   reconnecting: {
     wrap: "border-amber-500/45 bg-amber-500/15 text-amber-300",
     dot: "bg-amber-400 animate-pulse",
-    text: "WS Reconnecting",
+    text: "Connecting to Backend...",
   },
   offline: {
-    wrap: "border-rose-500/45 bg-rose-500/15 text-rose-300",
-    dot: "bg-rose-400",
-    text: "WS Offline",
+    wrap: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+    dot: "bg-amber-400 animate-pulse",
+    text: "Connecting to Backend...",
   },
 };
 
@@ -66,6 +66,7 @@ export function App() {
     chartHistory,
     shieldEvents,
     connectionStatus,
+    isSlowConnecting,
     isRunning,
     aiFaultActive,
     scenario,
@@ -106,16 +107,30 @@ export function App() {
             {/* Title + WS Pill */}
             <div className="flex items-center gap-3">
               <div>
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <h1 className="font-display text-base font-bold tracking-tight text-slate-100">
                     AegisFlow <span className="text-cyan-300">v2.0</span>
                   </h1>
                   <span
+                    title={
+                      connectionStatus !== "connected" && isSlowConnecting
+                        ? "Cloud server waking up, ~30–50s..."
+                        : undefined
+                    }
                     className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-sans text-[11px] font-medium ${statusStyle.wrap}`}
                   >
                     <span className={`h-2 w-2 rounded-full ${statusStyle.dot}`} />
                     {statusStyle.text}
                   </span>
+                  {connectionStatus !== "connected" && isSlowConnecting ? (
+                    <span
+                      role="status"
+                      aria-live="polite"
+                      className="font-sans text-[11px] text-amber-300/80"
+                    >
+                      Cloud server waking up, ~30–50s...
+                    </span>
+                  ) : null}
                 </div>
                 <p className="font-sans text-[11px] text-slate-400">
                   Predictive Emergency Corridor Command Center
