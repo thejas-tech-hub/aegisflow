@@ -13,8 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-
 from orchestrator.baseline_evp import IsolatedEVPController
 from orchestrator.controller import AegisFlowController
 from orchestrator.corridor_physics import CorridorPhysicsSim, ScenarioPreset
@@ -442,8 +440,16 @@ class MonteCarloEvaluator:
 
     def _generate_charts(self, report: dict[str, Any]) -> list[Path]:
         """Render 3 dark-mode 300-DPI benchmark charts inside output_dir."""
-        matplotlib.use("Agg")
-        from matplotlib import pyplot as plt
+        try:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            from matplotlib import pyplot as plt
+        except ImportError as exc:
+            raise RuntimeError(
+                "matplotlib is required to render benchmark charts. "
+                "Install matplotlib or run with generate_artifacts=False."
+            ) from exc
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         mc = report["monte_carlo"]

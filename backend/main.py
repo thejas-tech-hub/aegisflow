@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
@@ -31,6 +33,16 @@ SimControlAction = Literal[
     "inject_ev",
     "toggle_fault",
 ]
+
+
+class RootResponse(BaseModel):
+    """Root landing response payload confirming gateway availability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    service: str
+    status: str
+    docs: str
 
 
 class HealthResponse(BaseModel):
@@ -122,13 +134,41 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+def _parse_allowed_origins() -> tuple[list[str], bool]:
+    """Parse ALLOWED_ORIGINS into CORS origins and credentials flag."""
+    raw_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+    if not raw_origins or raw_origins == "*":
+        return ["*"], False
+    origins = [
+        origin.strip().rstrip("/")
+        for origin in raw_origins.split(",")
+        if origin.strip()
+    ]
+    if not origins or "*" in origins:
+        return ["*"], False
+    return origins, True
+
+
+_allowed_origins, _allow_credentials = _parse_allowed_origins()
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/", response_model=RootResponse)
+async def root_status() -> RootResponse:
+    """Confirm gateway availability at the root URL."""
+    return RootResponse(
+        service="aegisflow-gateway",
+        status="ok",
+        docs="/docs",
+    )
 
 
 @app.get("/api/v1/health", response_model=HealthResponse)
@@ -269,7 +309,22 @@ async def corridor_websocket(websocket: WebSocket) -> None:
     await hub.register_client(websocket)
     try:
         while True:
-            await websocket.receive_text()
+            message = await websocket.receive_text()
+            stripped = message.strip()
+            is_ping = stripped == "ping"
+            if not is_ping and stripped.startswith("{"):
+                try:
+                    payload = json.loads(stripped)
+                    is_ping = (
+                        isinstance(payload, dict) and payload.get("type") == "ping"
+                    )
+                except json.JSONDecodeError:
+                    is_ping = False
+            if is_ping:
+                try:
+                    await websocket.send_json({"type": "pong"})
+                except (WebSocketDisconnect, RuntimeError, OSError):
+                    break
     except WebSocketDisconnect:
         pass
     finally:

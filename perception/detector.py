@@ -6,13 +6,12 @@ import argparse
 import logging
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import cv2
-import httpx
 import numpy as np
-import supervision as sv
 
 from perception.spatial import (
     DEFAULT_CALIBRATION_PATH,
@@ -46,6 +45,29 @@ _SYNTHETIC_CLASS_IDS: dict[VehicleClass, int] = {
 }
 
 
+@dataclass
+class _SimpleDetections:
+    """Lightweight numpy-backed detections container compatible with sv.Detections."""
+
+    xyxy: np.ndarray
+    confidence: np.ndarray | None = None
+    class_id: np.ndarray | None = None
+    tracker_id: np.ndarray | None = None
+
+    def __len__(self) -> int:
+        """Return number of detections."""
+        return int(len(self.xyxy))
+
+
+def _import_supervision() -> Any | None:
+    """Lazily import supervision only when installed and needed for video inference."""
+    try:
+        import supervision as sv
+    except ImportError:
+        return None
+    return sv
+
+
 class _FallbackByteTrack:
     """Lightweight IoU/centroid tracker used when supervision lacks sv.ByteTrack."""
 
@@ -54,8 +76,8 @@ class _FallbackByteTrack:
         self._next_id = 1
         self._prev_tracks: dict[int, tuple[float, float]] = {}
 
-    def update_with_detections(self, detections: sv.Detections) -> sv.Detections:
-        """Assign persistent tracker_id values to sv.Detections."""
+    def update_with_detections(self, detections: Any) -> Any:
+        """Assign persistent tracker_id values to detections."""
         if len(detections) == 0:
             detections.tracker_id = np.empty((0,), dtype=int)
             return detections
@@ -112,7 +134,10 @@ class RoadsidePerceptionNode:
 
         self.mapper = BEVSpatialMapper(calibration_path=calibration_path)
         self.inv_homography: np.ndarray = np.linalg.inv(self.mapper.homography_matrix)
-        byte_track_cls = getattr(sv, "ByteTrack", None)
+        self._sv: Any | None = None if self.demo_synthetic else _import_supervision()
+        byte_track_cls = (
+            getattr(self._sv, "ByteTrack", None) if self._sv is not None else None
+        )
         self.tracker: Any = (
             byte_track_cls(frame_rate=round(self.fps))
             if byte_track_cls is not None
@@ -122,9 +147,11 @@ class RoadsidePerceptionNode:
         self._model: Any | None = None
         self._prev_bev_pose: dict[int, tuple[float, float, float]] = {}
         self._smoothed_speed: dict[int, float] = {}
-        self._http_client: httpx.Client | None = (
-            httpx.Client(timeout=2.0) if self.api_url else None
-        )
+        self._http_client: Any | None = None
+        if self.api_url:
+            import httpx
+
+            self._http_client = httpx.Client(timeout=2.0)
 
     def close(self) -> None:
         """Release HTTP client resources."""
@@ -135,7 +162,13 @@ class RoadsidePerceptionNode:
     def _get_model(self) -> Any:
         """Lazily load Ultralytics YOLOv11n only when running real frame inference."""
         if self._model is None:
-            from ultralytics import YOLO
+            try:
+                from ultralytics import YOLO
+            except ImportError as exc:
+                raise RuntimeError(
+                    "The 'ultralytics' package is required for YOLOv11n inference. "
+                    "Install perception/requirements.txt or run in demo_synthetic mode."
+                ) from exc
 
             self._model = YOLO(self.model_path)
         return self._model
@@ -151,7 +184,7 @@ class RoadsidePerceptionNode:
         frame_idx: int,
         width: int = 1280,
         height: int = 720,
-    ) -> tuple[np.ndarray, sv.Detections, list[VehicleClass]]:
+    ) -> tuple[np.ndarray, Any, list[VehicleClass]]:
         """Generate a realistic synthetic oblique CCTV frame with an approaching ambulance."""
         frame = np.full((height, width, 3), (28, 32, 38), dtype=np.uint8)
 
@@ -245,29 +278,47 @@ class RoadsidePerceptionNode:
             confidences.append(0.95 if v_class == "ambulance" else 0.90)
             vehicle_classes.append(v_class)
 
-        detections = sv.Detections(
-            xyxy=np.array(boxes, dtype=np.float32),
-            confidence=np.array(confidences, dtype=np.float32),
-            class_id=np.array(class_ids, dtype=int),
-        )
+        xyxy = np.array(boxes, dtype=np.float32)
+        confidence = np.array(confidences, dtype=np.float32)
+        class_id = np.array(class_ids, dtype=int)
+        if self._sv is not None:
+            detections: Any = self._sv.Detections(
+                xyxy=xyxy,
+                confidence=confidence,
+                class_id=class_id,
+            )
+        else:
+            detections = _SimpleDetections(
+                xyxy=xyxy,
+                confidence=confidence,
+                class_id=class_id,
+            )
         return frame, detections, vehicle_classes
 
     def _detect_with_yolo(
         self,
         frame: np.ndarray,
-    ) -> tuple[sv.Detections, list[VehicleClass]]:
+    ) -> tuple[Any, list[VehicleClass]]:
         """Run YOLOv11n inference and filter to road vehicle classes."""
+        sv_mod = self._sv or _import_supervision()
+        if sv_mod is None:
+            raise RuntimeError(
+                "The 'supervision' package is required for YOLOv11n video inference. "
+                "Install perception/requirements.txt or run in demo_synthetic mode."
+            )
+        self._sv = sv_mod
+
         model = self._get_model()
         results = model(frame, verbose=False)[0]
-        detections = sv.Detections.from_ultralytics(results)
+        detections = sv_mod.Detections.from_ultralytics(results)
 
         if detections.class_id is None or len(detections) == 0:
-            return sv.Detections.empty(), []
+            return sv_mod.Detections.empty(), []
 
         keep_mask = np.isin(detections.class_id, list(_YOLO_COCO_TO_CLASS.keys()))
         filtered = detections[keep_mask]
         if filtered.class_id is None or len(filtered) == 0:
-            return sv.Detections.empty(), []
+            return sv_mod.Detections.empty(), []
 
         classes = [
             _YOLO_COCO_TO_CLASS.get(int(cid), "car") for cid in filtered.class_id
@@ -314,7 +365,7 @@ class RoadsidePerceptionNode:
         frame: np.ndarray,
         timestamp_s: float,
         frame_idx: int = 0,
-        precomputed_detections: tuple[sv.Detections, list[VehicleClass]] | None = None,
+        precomputed_detections: tuple[Any, list[VehicleClass]] | None = None,
     ) -> tuple[JunctionStatePacket, np.ndarray]:
         """Process one CCTV frame into a JunctionStatePacket and side-by-side visual."""
         if precomputed_detections is not None:
@@ -450,6 +501,8 @@ class RoadsidePerceptionNode:
                 packets.append(packet)
                 last_emit_t = t_s
                 if self.api_url:
+                    import httpx
+
                     try:
                         self.post_state_packet(packet)
                     except httpx.HTTPError as exc:
@@ -499,6 +552,8 @@ class RoadsidePerceptionNode:
                     packets.append(packet)
                     last_emit_t = t_s
                     if self.api_url:
+                        import httpx
+
                         try:
                             self.post_state_packet(packet)
                         except httpx.HTTPError as exc:
